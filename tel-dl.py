@@ -7,6 +7,8 @@ import time
 import logging
 from pathlib import Path
 from dotenv import load_dotenv
+from concurrent.futures import ThreadPoolExecutor
+import threading
 
 from telethon import TelegramClient, utils
 from telethon.tl.functions.upload import GetFileRequest
@@ -49,6 +51,9 @@ class SocketPoolDownloader:
         self.completed_count = 0
         self.total_videos = 0
         self.print_lock = asyncio.Lock()
+        self.executor = ThreadPoolExecutor(max_workers=10)
+        self.file_locks: dict[str, threading.Lock] = {}
+
 
     async def _get_pool(self, dc_id: int) -> asyncio.Queue:
         if dc_id not in self.dc_locks:
@@ -124,51 +129,84 @@ class SocketPoolDownloader:
             file_reference=doc.file_reference,
             thumb_size="",
         )
-        with open(file_path, "wb") as f:
+        if file_path not in self.file_locks:
+            self.file_locks[file_path] = threading.Lock()
+        file_write_lock = self.file_locks[file_path]
+
+        os.makedirs(os.path.dirname(file_path), exist_ok=True)
+
+        f = None
+        try:
+            if not os.path.exists(file_path):
+                f = open(file_path, "wb")
+                f.write(b"")
+                f.close()
+                f = open(file_path, "r+b")
+            else:
+                f = open(file_path, "r+b")
             if file_size > 0:
                 f.seek(file_size - 1)
                 f.write(b"\0")
-        chunk_queue = asyncio.Queue()
-        for part_idx in range(total_parts):
-            chunk_queue.put_nowait(part_idx * part_size)
-        file_downloaded = 0
-        file_lock = asyncio.Lock()
+                f.flush()
 
-        async def chunk_worker():
-            nonlocal file_downloaded
-            while not chunk_queue.empty():
-                try:
-                    offset = chunk_queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
-                sender = await pool.get()
-                try:
-                    if not sender.is_connected():
-                        await sender.connect()
-                    result = await self.client._call(
-                        sender,
-                        GetFileRequest(location=location, offset=offset, limit=part_size),
-                    )
-                except Exception:
-                    chunk_queue.put_nowait(offset)
-                    await asyncio.sleep(0.2)
-                    continue
-                finally:
-                    pool.put_nowait(sender)
-                chunk = result.bytes
-                with open(file_path, "r+b") as f:
-                    f.seek(offset)
-                    f.write(chunk)
-                async with file_lock:
-                    file_downloaded += len(chunk)
-                    self.total_bytes_downloaded += len(chunk)
-                    self.active_files[message.id] = (short_name, file_downloaded, file_size)
-                await self._update_status()
-                chunk_queue.task_done()
+            chunk_queue = asyncio.Queue()
+            for part_idx in range(total_parts):
+                chunk_queue.put_nowait(part_idx * part_size)
+            file_downloaded = 0
+            file_lock = asyncio.Lock()
 
-        workers = [asyncio.create_task(chunk_worker()) for _ in range(min(3, total_parts))]
+            async def chunk_worker():
+                nonlocal file_downloaded
+                while not chunk_queue.empty():
+                    try:
+                        offset = chunk_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    
+                    sender = await pool.get()
+                    result = None
+                    success = False
+                    retries = 0
+                    
+                    while not success:
+                        try:
+                            if not sender.is_connected():
+                                await sender.connect()
+                            result = await self.client._call(
+                                sender,
+                                GetFileRequest(location=location, offset=offset, limit=part_size),
+                            )
+                            success = True
+                        except Exception:
+                            retries += 1
+                            wait_time = min(8, 0.2 * (2 ** (retries - 1)))
+                            await asyncio.sleep(wait_time)
+                        finally:
+                            pool.put_nowait(sender)
+                    
+                    chunk = result.bytes
+                    
+                    loop = asyncio.get_running_loop()
+                    def write_chunk():
+                        with file_write_lock:
+                            f.seek(offset)
+                            f.write(chunk)
+                            f.flush()
+                    
+                    await loop.run_in_executor(self.executor, write_chunk)
 
-        await asyncio.gather(*workers)
+                    async with file_lock:
+                        file_downloaded += len(chunk)
+                        self.total_bytes_downloaded += len(chunk)
+                        self.active_files[message.id] = (short_name, file_downloaded, file_size)
+                    await self._update_status()
+                    chunk_queue.task_done()
+
+            workers = [asyncio.create_task(chunk_worker()) for _ in range(min(4, total_parts))]
+            await asyncio.gather(*workers)
+        finally:
+            if f:
+                f.close()
         self.active_files.pop(message.id, None)
         self.completed_count += 1
         sys.stdout.write(f"\r[Completed {self.completed_count}/{self.total_videos}] {filename:<70}\n")
