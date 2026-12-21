@@ -39,5 +39,5 @@ Thumbs.db
 *.zip
 *.tar
 *.gz
-.session
+*.session
 
