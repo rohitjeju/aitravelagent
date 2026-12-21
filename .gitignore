@@ -40,4 +40,5 @@ Thumbs.db
 *.tar
 *.gz
 *.session
+*.session-journal
 
