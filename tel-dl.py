@@ -5,6 +5,8 @@ import re
 import sys
 import time
 import logging
+from pathlib import Path
+from dotenv import load_dotenv
 
 from telethon import TelegramClient, utils
 from telethon.tl.functions.upload import GetFileRequest
@@ -18,14 +20,18 @@ logging.getLogger("telethon").setLevel(logging.ERROR)
 if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
+env_path = Path(__file__).resolve().parent / ".env"
+load_dotenv(dotenv_path=env_path)
+
 # ==========================================
 # CONFIGURATION - REPLACE WITH YOUR DETAILS
 # ==========================================
-API_ID = 12345678  # Replace with your integer API ID
-API_HASH = "your_api_hash_here"  # Keep the quotes around your API Hash!
-DOWNLOAD_FOLDER = "downloaded_videos"
+API_ID = int(os.getenv("TELEGRAM_API_ID"))  # Replace with your integer API ID
+API_HASH = os.getenv("TELEGRAM_API_HASH")  # Keep the quotes around your API Hash!
+DOWNLOAD_FOLDER = os.getenv("DOWNLOAD_FOLDER")
+CONNECTIONS_PER_FILE = 8  # Maximizes Telegram Premium download speed
 TOTAL_SOCKETS_PER_DC = 8  # Total parallel TCP sockets shared across active videos
-CONCURRENT_VIDEOS = 3     # Number of videos to download at the exact same time
+CONCURRENT_VIDEOS = 3     # Number of videos
 # ==========================================
 
 class SocketPoolDownloader:
@@ -137,10 +143,16 @@ class SocketPoolDownloader:
                     break
                 sender = await pool.get()
                 try:
+                    if not sender.is_connected():
+                        await sender.connect()
                     result = await self.client._call(
                         sender,
                         GetFileRequest(location=location, offset=offset, limit=part_size),
                     )
+                except Exception:
+                    chunk_queue.put_nowait(offset)
+                    await asyncio.sleep(0.2)
+                    continue
                 finally:
                     pool.put_nowait(sender)
                 chunk = result.bytes
@@ -154,7 +166,8 @@ class SocketPoolDownloader:
                 await self._update_status()
                 chunk_queue.task_done()
 
-        workers = [asyncio.create_task(chunk_worker()) for _ in range(min(4, total_parts))]
+        workers = [asyncio.create_task(chunk_worker()) for _ in range(min(3, total_parts))]
+
         await asyncio.gather(*workers)
         self.active_files.pop(message.id, None)
         self.completed_count += 1
