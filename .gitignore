@@ -1,0 +1,43 @@
+# Byte-compiled / optimized files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual Environments
+.venv/
+venv/
+ENV/
+env/
+
+# Environment variables and secrets
+.env
+.env.*
+
+# IDEs and Editors
+.vscode/
+.idea/
+.claude/
+
+# Build and Distribution
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# Logs and Data
+*.log
+downloaded_videos/
+data/
+tmp/
+
+# Operating System Files
+.DS_Store
+Thumbs.db
+
+# Archives
+*.zip
+*.tar
+*.gz
+.session
+
